@@ -60,3 +60,229 @@ vita_create_vpk(reaper.vpk ${VITA_TITLEID} reaper.self
   VERSION ${VITA_VERSION}
   NAME ${VITA_APP_NAME}
 )
+// MQ-9 Reaper ISR sim for PS Vita (VitaSDK + vita2d)
+// Controls:
+//   Left stick X : bank / turn
+//   Left stick Y : throttle (up = faster)
+//   R trigger    : focus sensor (faster scan, narrower radius)
+//   Cross        : start / restart
+
+#include <psp2/ctrl.h>
+#include <psp2/kernel/processmgr.h>
+#include <vita2d.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+#define SW 960
+#define SH 544
+#define WORLD 1800.0f
+#define NTARGETS 6
+#define NTHREATS 4
+
+typedef struct { float x, y, scan; int done; } Target;
+typedef struct { float x, y, r; } Threat;
+typedef enum { TITLE, PLAY, WIN, LOSE } State;
+
+static Target targets[NTARGETS];
+static Threat threats[NTHREATS];
+static float px, py, heading, speed, fuel, hull, missionTime;
+static const float baseX = 900, baseY = 900;
+static const char *loseReason = "";
+
+static float frand(float a, float b) { return a + (b - a) * (rand() / (float)RAND_MAX); }
+static float dist(float ax, float ay, float bx, float by) { return hypotf(ax - bx, ay - by); }
+
+static void ring(float x, float y, float r, uint32_t c) {
+    const int n = 48;
+    for (int i = 0; i < n; i++) {
+        float a0 = i * 6.2831853f / n, a1 = (i + 1) * 6.2831853f / n;
+        vita2d_draw_line(x + cosf(a0) * r, y + sinf(a0) * r,
+                         x + cosf(a1) * r, y + sinf(a1) * r, c);
+    }
+}
+
+static void resetGame(void) {
+    px = baseX; py = baseY; heading = -1.5708f; speed = 90;
+    fuel = 100; hull = 100; missionTime = 0;
+    for (int i = 0; i < NTHREATS; i++) {
+        threats[i].x = frand(200, WORLD - 200);
+        threats[i].y = frand(200, WORLD - 200);
+        threats[i].r = frand(120, 190);
+        if (dist(threats[i].x, threats[i].y, baseX, baseY) < 350) { i--; }
+    }
+    for (int i = 0; i < NTARGETS; i++) {
+        targets[i].x = frand(120, WORLD - 120);
+        targets[i].y = frand(120, WORLD - 120);
+        targets[i].scan = 0; targets[i].done = 0;
+        if (dist(targets[i].x, targets[i].y, baseX, baseY) < 250) { i--; }
+    }
+}
+
+static int allScanned(void) {
+    for (int i = 0; i < NTARGETS; i++) if (!targets[i].done) return 0;
+    return 1;
+}
+
+static void drawDrone(float x, float y, float h) {
+    uint32_t c = RGBA8(210, 215, 220, 255);
+    float ch = cosf(h), sh = sinf(h);
+    float pts[][2] = {
+        {16, 0}, {-14, 0},   // fuselage
+        {2, -30}, {2, 30},   // wings
+        {-12, -9}, {-12, 9}, // V-tail
+    };
+    float w[6][2];
+    for (int i = 0; i < 6; i++) {
+        w[i][0] = x + pts[i][0] * ch - pts[i][1] * sh;
+        w[i][1] = y + pts[i][0] * sh + pts[i][1] * ch;
+    }
+    vita2d_draw_line(w[0][0], w[0][1], w[1][0], w[1][1], c);
+    vita2d_draw_line(w[2][0], w[2][1], w[3][0], w[3][1], c);
+    vita2d_draw_line(w[1][0], w[1][1], w[4][0], w[4][1], c);
+    vita2d_draw_line(w[1][0], w[1][1], w[5][0], w[5][1], c);
+    vita2d_draw_fill_circle(w[0][0], w[0][1], 3, RGBA8(255, 255, 255, 255));
+}
+
+static void bar(int x, int y, int w, float frac, uint32_t col) {
+    if (frac < 0) frac = 0;
+    vita2d_draw_rectangle(x, y, w, 10, RGBA8(0, 0, 0, 160));
+    vita2d_draw_rectangle(x, y, (int)(w * frac), 10, col);
+}
+
+int main(void) {
+    vita2d_init();
+    vita2d_set_clear_color(RGBA8(18, 28, 20, 255));
+    vita2d_pgf *pgf = vita2d_load_default_pgf();
+
+    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+    srand(sceKernelGetProcessTimeLow());
+    resetGame();
+
+    State state = TITLE;
+    SceCtrlData pad;
+    const float dt = 1.0f / 60.0f;
+
+    while (1) {
+        sceCtrlPeekBufferPositive(0, &pad, 1);
+        float lx = (pad.lx - 128) / 128.0f, ly = (pad.ly - 128) / 128.0f;
+        if (fabsf(lx) < 0.15f) lx = 0;
+        if (fabsf(ly) < 0.15f) ly = 0;
+        int focus = (pad.buttons & SCE_CTRL_RTRIGGER) != 0;
+        int cross = (pad.buttons & SCE_CTRL_CROSS) != 0;
+
+        if (state == TITLE || state == WIN || state == LOSE) {
+            if (cross) { resetGame(); state = PLAY; }
+        } else if (state == PLAY) {
+            missionTime += dt;
+            heading += lx * 1.4f * dt;
+            speed -= ly * 50.0f * dt;
+            if (speed < 40) speed = 40;
+            if (speed > 160) speed = 160;
+            px += cosf(heading) * speed * dt;
+            py += sinf(heading) * speed * dt;
+            if (px < 0) px = 0;
+            if (px > WORLD) px = WORLD;
+            if (py < 0) py = 0;
+            if (py > WORLD) py = WORLD;
+
+            fuel -= (0.25f + 0.35f * speed / 160.0f) * dt;
+
+            float scanR = focus ? 45 : 75;
+            float rate = focus ? 0.5f : 0.25f;
+            for (int i = 0; i < NTARGETS; i++) {
+                if (targets[i].done) continue;
+                if (dist(px, py, targets[i].x, targets[i].y) < scanR && speed < 110) {
+                    targets[i].scan += rate * dt;
+                    if (targets[i].scan >= 1) { targets[i].scan = 1; targets[i].done = 1; }
+                }
+            }
+            for (int i = 0; i < NTHREATS; i++)
+                if (dist(px, py, threats[i].x, threats[i].y) < threats[i].r)
+                    hull -= 14.0f * dt;
+
+            if (allScanned() && dist(px, py, baseX, baseY) < 70 && speed < 90) state = WIN;
+            if (hull <= 0) { loseReason = "Aircraft lost to air defenses."; state = LOSE; }
+            if (fuel <= 0) { loseReason = "Out of fuel."; state = LOSE; }
+        }
+
+        // ---------- draw ----------
+        float cx = px - SW / 2, cy = py - SH / 2;
+        vita2d_start_drawing();
+        vita2d_clear_screen();
+
+        for (int g = 0; g <= (int)WORLD; g += 100) {
+            uint32_t gc = RGBA8(30, 48, 34, 255);
+            vita2d_draw_line(g - cx, 0 - cy, g - cx, WORLD - cy, gc);
+            vita2d_draw_line(0 - cx, g - cy, WORLD - cx, g - cy, gc);
+        }
+        uint32_t bc = RGBA8(90, 90, 90, 255);
+        vita2d_draw_line(-cx, -cy, WORLD - cx, -cy, bc);
+        vita2d_draw_line(-cx, WORLD - cy, WORLD - cx, WORLD - cy, bc);
+        vita2d_draw_line(-cx, -cy, -cx, WORLD - cy, bc);
+        vita2d_draw_line(WORLD - cx, -cy, WORLD - cx, WORLD - cy, bc);
+
+        vita2d_draw_rectangle(baseX - 8 - cx, baseY - 40 - cy, 16, 80, RGBA8(70, 70, 75, 255));
+        ring(baseX - cx, baseY - cy, 70, RGBA8(80, 200, 255, 255));
+
+        for (int i = 0; i < NTHREATS; i++) {
+            vita2d_draw_fill_circle(threats[i].x - cx, threats[i].y - cy, threats[i].r, RGBA8(200, 30, 30, 40));
+            ring(threats[i].x - cx, threats[i].y - cy, threats[i].r, RGBA8(220, 50, 50, 255));
+        }
+        for (int i = 0; i < NTARGETS; i++) {
+            uint32_t tc = targets[i].done ? RGBA8(80, 220, 100, 255) : RGBA8(255, 220, 60, 255);
+            float tx = targets[i].x - cx, ty = targets[i].y - cy;
+            vita2d_draw_rectangle(tx - 5, ty - 5, 10, 10, tc);
+            ring(tx, ty, focus ? 45 : 75, RGBA8(255, 220, 60, 90));
+            if (!targets[i].done && targets[i].scan > 0)
+                bar((int)tx - 25, (int)ty + 18, 50, targets[i].scan, RGBA8(255, 220, 60, 255));
+        }
+
+        drawDrone(SW / 2, SH / 2, heading);
+        if (focus) ring(SW / 2, SH / 2, 45, RGBA8(255, 255, 255, 120));
+
+        int scanned = 0;
+        for (int i = 0; i < NTARGETS; i++) scanned += targets[i].done;
+        vita2d_pgf_draw_textf(pgf, 20, 28, RGBA8(255, 255, 255, 255), 1.0f,
+                              "SPD %3.0f kt   TGT %d/%d   T+%03d s", speed, scanned, NTARGETS, (int)missionTime);
+        vita2d_pgf_draw_text(pgf, 20, 52, RGBA8(255, 255, 255, 255), 1.0f, "FUEL");
+        bar(70, 42, 160, fuel / 100.0f, RGBA8(255, 180, 40, 255));
+        vita2d_pgf_draw_text(pgf, 20, 76, RGBA8(255, 255, 255, 255), 1.0f, "HULL");
+        bar(70, 66, 160, hull / 100.0f, RGBA8(80, 220, 100, 255));
+        if (state == PLAY && speed >= 110)
+            vita2d_pgf_draw_text(pgf, 20, 100, RGBA8(255, 120, 120, 255), 1.0f, "TOO FAST TO SCAN - SLOW DOWN");
+        if (state == PLAY && allScanned())
+            vita2d_pgf_draw_text(pgf, SW / 2 - 130, 40, RGBA8(80, 200, 255, 255), 1.2f, "ALL TARGETS SCANNED - RTB");
+
+        float bd = atan2f(baseY - py, baseX - px);
+        vita2d_draw_fill_circle(SW / 2 + cosf(bd) * 90, SH / 2 + sinf(bd) * 90, 4, RGBA8(80, 200, 255, 255));
+
+        if (state == TITLE) {
+            vita2d_draw_rectangle(0, 0, SW, SH, RGBA8(0, 0, 0, 170));
+            vita2d_pgf_draw_text(pgf, 300, 170, RGBA8(255, 255, 255, 255), 2.0f, "MQ-9 REAPER");
+            vita2d_pgf_draw_text(pgf, 220, 240, RGBA8(200, 200, 200, 255), 1.0f, "Left stick: turn / throttle    R: focus sensor");
+            vita2d_pgf_draw_text(pgf, 150, 275, RGBA8(200, 200, 200, 255), 1.0f, "Loiter slowly over yellow targets to scan them. Avoid red zones.");
+            vita2d_pgf_draw_text(pgf, 215, 310, RGBA8(200, 200, 200, 255), 1.0f, "Scan everything, then return to base and slow down to land.");
+            vita2d_pgf_draw_text(pgf, 360, 380, RGBA8(255, 220, 60, 255), 1.2f, "Press X to start");
+        } else if (state == WIN || state == LOSE) {
+            vita2d_draw_rectangle(0, 0, SW, SH, RGBA8(0, 0, 0, 170));
+            if (state == WIN) {
+                vita2d_pgf_draw_text(pgf, 290, 200, RGBA8(80, 220, 100, 255), 2.0f, "MISSION COMPLETE");
+                vita2d_pgf_draw_textf(pgf, 340, 260, RGBA8(255, 255, 255, 255), 1.0f,
+                                      "Time %d s   Fuel left %.0f%%   Hull %.0f%%", (int)missionTime, fuel, hull);
+            } else {
+                vita2d_pgf_draw_text(pgf, 320, 200, RGBA8(230, 70, 70, 255), 2.0f, "MISSION FAILED");
+                vita2d_pgf_draw_text(pgf, 340, 260, RGBA8(255, 255, 255, 255), 1.0f, loseReason);
+            }
+            vita2d_pgf_draw_text(pgf, 340, 340, RGBA8(255, 220, 60, 255), 1.2f, "Press X to fly again");
+        }
+
+        vita2d_end_drawing();
+        vita2d_swap_buffers();
+    }
+
+    vita2d_free_pgf(pgf);
+    vita2d_fini();
+    sceKernelExitProcess(0);
+    return 0;
+}
