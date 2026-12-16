@@ -1,0 +1,29 @@
+name: Build Vita VPK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: vitasdk/vitasdk:latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure and Build
+        run: |
+          mkdir -p build
+          cd build
+          cmake ..
+          make -j$(nproc)
+
+      - name: Upload VPK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vita-homebrew-vpk
+          path: build/*.vpk
