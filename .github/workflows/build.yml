@@ -27,3 +27,36 @@ jobs:
         with:
           name: vita-homebrew-vpk
           path: build/*.vpk
+          cmake_minimum_required(VERSION 3.2)
+
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  if(DEFINED ENV{VITASDK})
+    set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
+  else()
+    message(FATAL_ERROR "Please define VITASDK to point to your SDK path!")
+  endif()
+endif()
+
+project(reaper)
+include("${VITASDK}/share/vita.cmake" REQUIRED)
+
+set(VITA_APP_NAME "MQ-9 Reaper")
+set(VITA_TITLEID  "REAP00001")
+set(VITA_VERSION  "01.00")
+
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -O2 -std=gnu99")
+
+add_executable(reaper src/main.c)
+
+target_link_libraries(reaper
+  vita2d
+  SceDisplay_stub SceGxm_stub SceSysmodule_stub SceCtrl_stub
+  ScePgf_stub ScePvf_stub SceCommonDialog_stub SceAppUtil_stub
+  freetype png jpeg z m c
+)
+
+vita_create_self(reaper.self reaper UNSAFE)
+vita_create_vpk(reaper.vpk ${VITA_TITLEID} reaper.self
+  VERSION ${VITA_VERSION}
+  NAME ${VITA_APP_NAME}
+)
